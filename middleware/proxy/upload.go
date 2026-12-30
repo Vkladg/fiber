@@ -1,13 +1,25 @@
 package proxy
 
 import (
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
+
+var errBodySent = errors.New("proxy: the streamed request body was already sent to an upstream")
+
+// failSentBody marks a streamed body that an upstream took. Only the start of it is still in memory and a second
+// upstream must not get that as the whole body.
+func failSentBody(req *fasthttp.Request, declared int) {
+	if !req.IsBodyStream() && !holdsBody(req, declared) {
+		bodystream.Fail(req, errBodySent)
+	}
+}
 
 // uploadBound ends the read of a request body the server streams (StreamRequestBody) when the exchange it is
 // forwarded in has run out of time.

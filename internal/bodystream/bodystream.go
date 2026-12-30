@@ -31,10 +31,10 @@ func (readKey) CombineKeeps() {}
 // Buffer reads a streamed body into req, since fasthttp's Body and PostArgs drain one whatever its size and keep a
 // read error as the body. Past limit (<= 0 is none) it fails with fasthttp.ErrBodyTooLarge; a failure is final.
 func Buffer(req *fasthttp.Request, limit int) error {
-	stream := req.BodyStream()
-	if failed, ok := stream.(failedReader); ok {
-		return failed.err
+	if err := Err(req); err != nil {
+		return err
 	}
+	stream := req.BodyStream()
 	if stream == nil {
 		return nil
 	}
@@ -45,8 +45,7 @@ func Buffer(req *fasthttp.Request, limit int) error {
 	// A declared length is read here too: the connection can fail before the stream ends there, and over limit
 	// the handler may have drained the stream already.
 	if err := sizedstream.ReadRequest(req, limit); err != nil {
-		// Part of the body is gone, so a later read must not see the rest as the body.
-		req.SetBodyStream(failedReader{err: err}, req.Header.ContentLength())
+		Fail(req, err)
 		return err
 	}
 	// For ReadStream. The first stream counts, because a handler may set another one after it has read the upload. An
@@ -77,11 +76,24 @@ func MultipartForm(req *fasthttp.Request, limit int) (*multipart.Form, error) {
 	if err == nil || !req.IsBodyStream() || !readsMultipartStream(req, err) {
 		return form, err
 	}
-	if failed, ok := req.BodyStream().(failedReader); ok {
-		return nil, failed.err
+	if failed := Err(req); failed != nil {
+		return nil, failed
 	}
-	req.SetBodyStream(failedReader{err: err}, req.Header.ContentLength())
+	Fail(req, err)
 	return nil, err
+}
+
+// Err returns the error of a body that Fail marked.
+func Err(req *fasthttp.Request) error {
+	if failed, ok := req.BodyStream().(failedReader); ok {
+		return failed.err
+	}
+	return nil
+}
+
+// Fail makes later reads of the body return err. Part of the body is lost and the rest must not pass for all of it.
+func Fail(req *fasthttp.Request, err error) {
+	req.SetBodyStream(failedReader{err: err}, req.Header.ContentLength())
 }
 
 // readsMultipartStream reports whether the parse that failed with err read from the stream. fasthttp refuses a body

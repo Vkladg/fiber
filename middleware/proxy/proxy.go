@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -381,10 +382,17 @@ func doActionBy(
 	if !deadline.IsZero() {
 		bound = time.Until(deadline)
 	}
+	if err := bodystream.Err(req); err != nil {
+		return err
+	}
 	hold := holdUpload(c.RequestCtx(), bound)
 	defer hold.end()
+	streamed, declared := req.IsBodyStream(), req.Header.ContentLength()
 	sent := action(cli, req, upstream, u)
 	hold.release()
+	if streamed {
+		failSentBody(req, declared)
+	}
 	return adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, cli.MaxResponseBodySize, bound)
 }
 

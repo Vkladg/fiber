@@ -481,6 +481,72 @@ func Test_Proxy_DoRedirects_StreamedRequestBody(t *testing.T) {
 	}
 }
 
+// Test_Proxy_StreamedRequestBody_SecondUpstream checks that a second upstream gets all of a streamed body or no request.
+func Test_Proxy_StreamedRequestBody_SecondUpstream(t *testing.T) {
+	t.Parallel()
+	large := strings.Repeat("a", 100_000)
+	forward := func(addr string) fiber.Handler { return Forward("http://" + addr) }
+	balancer := func(addr string) fiber.Handler { return Balancer(Config{Servers: []string{addr}}) }
+	for _, tc := range []struct {
+		build    func(addr string) fiber.Handler
+		name     string
+		body     string
+		wantBody string
+		wantHits int32 // requests that reached the second upstream
+		chunked  bool
+		refused  bool // the first upstream cannot be reached
+		buffered bool // the handler calls c.Body() first
+	}{
+		{name: "Forward", build: forward, body: large, wantBody: errBodySent.Error()},
+		{name: "Forward, chunked", build: forward, body: large, chunked: true, wantBody: errBodySent.Error()},
+		{name: "Forward, small", build: forward, body: "payload", wantBody: "stored 7", wantHits: 1},
+		{name: "Forward, first refused", build: forward, body: large, refused: true, wantBody: "stored 100000", wantHits: 1},
+		{name: "Forward, buffered", build: forward, body: large, chunked: true, buffered: true, wantBody: "stored 100000", wantHits: 1},
+		{name: "Balancer", build: balancer, body: large, wantBody: errBodySent.Error()},
+		{name: "Balancer, chunked", build: balancer, body: large, chunked: true, wantBody: errBodySent.Error()},
+		{name: "Balancer, small", build: balancer, body: "payload", wantBody: "stored 7", wantHits: 1},
+		{name: "Balancer, first refused", build: balancer, body: large, refused: true, wantBody: "stored 100000", wantHits: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var hits atomic.Int32
+			busy, backup := fiber.New(), fiber.New()
+			busy.Post("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusServiceUnavailable) })
+			backup.Post("/", func(c fiber.Ctx) error {
+				hits.Add(1)
+				return c.SendString("stored " + strconv.Itoa(len(c.Body())))
+			})
+			firstAddr := listenUpstream(t, busy)
+			if tc.refused {
+				ln := proxyTestListen(t)
+				firstAddr = ln.Addr().String()
+				require.NoError(t, ln.Close())
+			}
+			first, second := tc.build(firstAddr), tc.build(listenUpstream(t, backup))
+			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			app.Post("/", func(c fiber.Ctx) error {
+				if tc.buffered {
+					_ = c.Body()
+				}
+				if err := first(c); err == nil && c.Response().StatusCode() < fiber.StatusInternalServerError {
+					return nil
+				}
+				return second(c)
+			})
+
+			req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(tc.body))
+			if tc.chunked {
+				req.TransferEncoding = []string{"chunked"}
+				req.ContentLength = -1
+			}
+			resp := apptest.Do(t, app, req, fiber.TestConfig{Timeout: 5 * time.Second, FailOnTimeout: true})
+			defer func() { require.NoError(t, resp.Body.Close()) }()
+			require.Equal(t, tc.wantBody, apptest.Body(t, resp))
+			require.Equal(t, tc.wantHits, hits.Load())
+		})
+	}
+}
+
 func Test_Proxy_Forward(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []realIPHandler{

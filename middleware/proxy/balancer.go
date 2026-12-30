@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -230,10 +231,17 @@ func Balancer(config ...Config) fiber.Handler {
 		if timeout <= 0 {
 			timeout = fasthttp.DefaultLBClientTimeout
 		}
+		if err := bodystream.Err(req); err != nil {
+			return err
+		}
 		hold := holdUpload(c.RequestCtx(), timeout)
 		defer hold.end()
+		streamed, declared := req.IsBodyStream(), req.Header.ContentLength()
 		sent := lbc.Do(req, upstream)
 		hold.release()
+		if streamed {
+			failSentBody(req, declared)
+		}
 		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
 			return err
 		}
